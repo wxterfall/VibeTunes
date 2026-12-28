@@ -8,7 +8,9 @@ import os
 import platform
 import random
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import time
 import uuid
@@ -106,18 +108,41 @@ FFMPEG_OPTIONS = "-vn"
 
 
 def ytdl_js_runtimes() -> dict[str, dict[str, str]]:
-    """Keep Deno enabled and use Playwright's Node if the host lacks node on PATH."""
-    runtimes: dict[str, dict[str, str]] = {"deno": {}, "node": {}}
-    if not shutil.which("node"):
+    """Select supported runtimes once at startup, including Playwright's bundled Node."""
+    candidates = [
+        ("deno", shutil.which("deno"), (2, 3, 0)),
+        ("node", shutil.which("node"), (22, 0, 0)),
+    ]
+    try:
+        filename = "node.exe" if os.name == "nt" else "node"
+        bundled = metadata.distribution("playwright").locate_file(
+            f"playwright/driver/{filename}"
+        )
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            candidates.append(("node", str(bundled), (22, 0, 0)))
+    except metadata.PackageNotFoundError:
+        pass
+
+    runtimes: dict[str, dict[str, str]] = {}
+    for name, path, minimum in candidates:
+        if not path or name in runtimes:
+            continue
         try:
-            filename = "node.exe" if os.name == "nt" else "node"
-            bundled = metadata.distribution("playwright").locate_file(
-                f"playwright/driver/{filename}"
+            result = subprocess.run(
+                [path, "--version"], capture_output=True, text=True,
+                timeout=4, check=True,
             )
-            if bundled.is_file() and os.access(bundled, os.X_OK):
-                runtimes["node"]["path"] = str(bundled)
-        except metadata.PackageNotFoundError:
-            pass
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            logger.warning("Cannot check %s at %s: %s", name, path, exc)
+            continue
+        version = re.match(r"(?:deno )?v?(\d+)\.(\d+)\.(\d+)", result.stdout.strip())
+        if not version or tuple(map(int, version.groups())) < minimum:
+            logger.warning("Skipping unsupported %s at %s", name, path)
+            continue
+        runtimes[name] = {"path": path}
+        logger.info("yt-dlp enabled %s %s at %s", name, ".".join(version.groups()), path)
+    if not runtimes:
+        logger.warning("No compatible JS runtime. Install Node 22+ or Deno 2.3+.")
     return runtimes
 
 
@@ -129,7 +154,6 @@ YTDL_OPTIONS: dict[str, Any] = {
     "socket_timeout": 15,
     "source_address": "0.0.0.0",
     # Let yt-dlp choose its YouTube clients for the installed version.
-    "js_runtimes": ytdl_js_runtimes(),
 }
 
 logging.basicConfig(
@@ -299,6 +323,7 @@ class Track:
     uploader: str | None = None
     synced_lyrics: SyncedLyrics | None = None
     synced_lyrics_status: str | None = None
+    http_headers: dict[str, str] | None = None
 
 
 class GuildPlayer:
@@ -1703,6 +1728,10 @@ class QueueView(discord.ui.View):
 
 def ytdl_extract_sync(query: str, *, flat: bool = False) -> dict[str, Any]:
     opts = dict(YTDL_OPTIONS)
+    # Test only candidate formats on YouTube. If one is denied, try the next.
+    host = (urlparse(query).hostname or "").lower()
+    if query.startswith("ytsearch") or host in {"youtube.com", "youtu.be"} or host.endswith(".youtube.com"):
+        opts["check_formats"] = "selected"
     if flat:
         opts["extract_flat"] = "in_playlist"
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -2829,6 +2858,7 @@ async def resolve_queue_item(item: QueueItem) -> Track:
     return Track(
         title=info.get("title") or item.title,
         stream_url=stream_url,
+        http_headers=info.get("http_headers"),
         webpage_url=info.get("webpage_url") or item.webpage_url,
         duration=info.get("duration") or source_info.get("duration"),
         requester=item.requester,
@@ -2884,10 +2914,27 @@ async def ensure_voice(ctx: commands.Context) -> discord.VoiceClient | None:
     return voice_client
 
 
+def ffmpeg_input_options(track: Track) -> str:
+    """Pass ordinary playback headers, excluding cookies and credentials."""
+    if not is_url(track.stream_url):
+        return FFMPEG_BEFORE_OPTIONS
+    allowed = {"user-agent", "referer", "origin", "accept", "accept-language"}
+    lines = []
+    for key, value in (track.http_headers or {}).items():
+        if not isinstance(key, str) or key.lower() not in allowed:
+            continue
+        if not isinstance(value, str) or not value or re.search(r"[\x00-\x1f\x7f]", value):
+            continue
+        lines.append(f"{key}: {value}\r\n")
+    if not lines:
+        return FFMPEG_BEFORE_OPTIONS
+    return FFMPEG_BEFORE_OPTIONS + " -headers " + shlex.quote("".join(lines))
+
+
 def make_audio_source(player: GuildPlayer, track: Track) -> discord.PCMVolumeTransformer:
     source = discord.FFmpegPCMAudio(
         track.stream_url,
-        before_options=FFMPEG_BEFORE_OPTIONS,
+        before_options=ffmpeg_input_options(track),
         options=FFMPEG_OPTIONS,
     )
     return discord.PCMVolumeTransformer(source, volume=player.volume)
@@ -3639,12 +3686,8 @@ def main() -> None:
         ejs_version = metadata.version("yt-dlp-ejs")
     except metadata.PackageNotFoundError:
         ejs_version = "missing (install yt-dlp[default])"
-    node = YTDL_OPTIONS["js_runtimes"]["node"].get("path") or shutil.which("node")
-    logger.info(
-        "yt-dlp %s | EJS %s | Deno %s | Node %s",
-        yt_dlp.version.__version__, ejs_version,
-        shutil.which("deno") or "not found", node or "not found",
-    )
+    logger.info("yt-dlp %s | EJS %s", yt_dlp.version.__version__, ejs_version)
+    YTDL_OPTIONS["js_runtimes"] = ytdl_js_runtimes()
     bot.run(DISCORD_TOKEN)
 
 
