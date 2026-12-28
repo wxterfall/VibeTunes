@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections import deque
@@ -28,6 +29,7 @@ import psutil
 import requests
 import spotipy
 import yt_dlp
+from yt_dlp.downloader.http import HttpFD
 from discord.ext import commands
 from dotenv import load_dotenv
 from spotipy.oauth2 import SpotifyClientCredentials
@@ -324,6 +326,7 @@ class Track:
     synced_lyrics: SyncedLyrics | None = None
     synced_lyrics_status: str | None = None
     http_headers: dict[str, str] | None = None
+    relay_audio: bool = False
 
 
 class GuildPlayer:
@@ -2854,11 +2857,21 @@ async def resolve_queue_item(item: QueueItem) -> Track:
     if not stream_url:
         raise RuntimeError("yt-dlp did not return a playable audio stream.")
 
+    # Keep manifest/live inputs with FFmpeg. For direct YouTube media, let
+    # yt-dlp do both the format check and the actual HTTP transfer.
+    host = (urlparse(stream_url).hostname or "").lower()
+    relay_audio = (
+        (host == "googlevideo.com" or host.endswith(".googlevideo.com"))
+        and info.get("protocol", urlparse(stream_url).scheme) in {"http", "https"}
+        and not info.get("is_live")
+        and not info.get("fragments")
+    )
     artist = item.artist or info.get("artist")
     return Track(
         title=info.get("title") or item.title,
         stream_url=stream_url,
         http_headers=info.get("http_headers"),
+        relay_audio=relay_audio,
         webpage_url=info.get("webpage_url") or item.webpage_url,
         duration=info.get("duration") or source_info.get("duration"),
         requester=item.requester,
@@ -2931,12 +2944,112 @@ def ffmpeg_input_options(track: Track) -> str:
     return FFMPEG_BEFORE_OPTIONS + " -headers " + shlex.quote("".join(lines))
 
 
+class AudioPipeDownloader(HttpFD):
+    """Use yt-dlp's normal HTTP transport, directing stdout to one decoder."""
+
+    def __init__(self, ydl: yt_dlp.YoutubeDL, output: Any):
+        super().__init__(ydl, ydl.params)
+        self.output = output
+
+    def sanitize_open(self, filename: str, open_mode: str):
+        if filename != "-":
+            raise ValueError("Audio relay requires pipe output.")
+        return self.output, "-"
+
+
+class YouTubePCM(discord.AudioSource):
+    """Feed direct YouTube audio to FFmpeg without a second HTTP client."""
+
+    def __init__(self, track: Track):
+        self._closed = threading.Event()
+        self._failure: str | None = None
+        self._played = False
+        self._process = subprocess.Popen(
+            [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-protocol_whitelist", "pipe", "-i", "pipe:0",
+                "-vn", "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1",
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        self._worker = threading.Thread(
+            target=self._feed, args=(track,), name="vibetunes-audio", daemon=True,
+        )
+        try:
+            self._worker.start()
+        except Exception:
+            self.cleanup()
+            raise
+        logger.info("YouTube playback: yt-dlp audio relay started")
+
+    def _feed(self, track: Track) -> None:
+        # The OS pipe applies backpressure when playback is paused. No audio
+        # file is saved. Closing stdin signals EOF to the decoder on all exits.
+        opts = {
+            **YTDL_OPTIONS, "noprogress": True, "continuedl": False,
+            "nopart": True, "updatetime": False, "retries": 1,
+            "http_chunk_size": 1024 * 1024, "buffersize": 32768,
+            "noresizebuffer": True,
+            # Report failures once via read(), without dumping signed URLs
+            # or expected broken-pipe messages during skip/stop.
+            "logger": logging.Logger("audio_transfer", level=logging.CRITICAL),
+        }
+        info = {"url": track.stream_url, "http_headers": track.http_headers or {}}
+        try:
+            with yt_dlp.YoutubeDL(opts, auto_init=False) as ydl:
+                downloader = AudioPipeDownloader(ydl, self._process.stdin)
+                if not downloader.real_download("-", info):
+                    self._failure = "YouTube audio transfer failed."
+        except Exception as exc:
+            if not self._closed.is_set():
+                status = getattr(exc, "status", None)
+                reason = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
+                self._failure = f"YouTube audio transfer failed ({reason})."
+        finally:
+            try:
+                self._process.stdin.close()
+            except OSError:
+                pass
+
+    def read(self) -> bytes:
+        # discord.py expects one 20 ms frame of stereo 48 kHz signed PCM.
+        frame = self._process.stdout.read(3840)
+        if len(frame) == 3840:
+            if not self._played:
+                logger.info("YouTube playback: first PCM frame decoded")
+                self._played = True
+            return frame
+        if not self._closed.is_set():
+            code = self._process.wait(timeout=5)
+            if self._failure:
+                raise RuntimeError(self._failure)
+            if code or not self._played:
+                raise RuntimeError(f"FFmpeg could not decode YouTube audio (exit {code}).")
+        return b""
+
+    def cleanup(self) -> None:
+        process = getattr(self, "_process", None)
+        if process is None or self._closed.is_set():
+            return
+        self._closed.set()
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        process.stdout.close()
+        # The worker owns stdin. Closing the decoder releases a blocked write.
+        if not self._worker.is_alive() and not process.stdin.closed:
+            process.stdin.close()
+
+
 def make_audio_source(player: GuildPlayer, track: Track) -> discord.PCMVolumeTransformer:
-    source = discord.FFmpegPCMAudio(
-        track.stream_url,
-        before_options=ffmpeg_input_options(track),
-        options=FFMPEG_OPTIONS,
-    )
+    if track.relay_audio:
+        source = YouTubePCM(track)
+    else:
+        source = discord.FFmpegPCMAudio(
+            track.stream_url,
+            before_options=ffmpeg_input_options(track),
+            options=FFMPEG_OPTIONS,
+        )
     return discord.PCMVolumeTransformer(source, volume=player.volume)
 
 
@@ -2950,12 +3063,25 @@ def on_track_done(guild_id: int, error: Exception | None) -> None:
             player.playback_active = False
             old_now_playing_messages = detach_now_playing_messages(player)
             was_manual_stop = player.manual_stop
+            failed = bool(error and not player.skip_requested and not was_manual_stop)
+            if failed:
+                # A failed track must not be enqueued forever in repeat mode.
+                player.current = None
             if was_manual_stop:
                 player.manual_stop = False
                 player.current = None
         await delete_messages(old_now_playing_messages)
         if was_manual_stop:
             return
+        if failed:
+            try:
+                await send_embed(
+                    player.text_channel, "Playback failed",
+                    "The audio stream stopped unexpectedly. Skipping this track.",
+                    color=ERROR_COLOR,
+                )
+            except discord.HTTPException:
+                logger.warning("Could not send playback error to Discord.")
         await play_next(guild_id)
 
     bot.loop.call_soon_threadsafe(lambda: asyncio.create_task(advance()))
@@ -3048,10 +3174,17 @@ async def play_next(guild_id: int) -> None:
             player.playback_started_at = time.monotonic()
             player.paused_started_at = None
             player.total_paused_seconds = 0.0
-            player.voice_client.play(
-                make_audio_source(player, track),
-                after=lambda error: on_track_done(guild_id, error),
-            )
+            source = None
+            try:
+                source = make_audio_source(player, track)
+                player.voice_client.play(
+                    source, after=lambda error: on_track_done(guild_id, error),
+                )
+            except Exception as exc:
+                if source is not None:
+                    source.cleanup()
+                on_track_done(guild_id, exc)
+                return
             TRACKS_STARTED += 1
 
     if old_now_playing_messages:
@@ -3686,7 +3819,7 @@ def main() -> None:
         ejs_version = metadata.version("yt-dlp-ejs")
     except metadata.PackageNotFoundError:
         ejs_version = "missing (install yt-dlp[default])"
-    logger.info("yt-dlp %s | EJS %s", yt_dlp.version.__version__, ejs_version)
+    logger.info("yt-dlp %s | EJS %s | YouTube relay v1", yt_dlp.version.__version__, ejs_version)
     YTDL_OPTIONS["js_runtimes"] = ytdl_js_runtimes()
     bot.run(DISCORD_TOKEN)
 
