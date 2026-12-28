@@ -8,13 +8,18 @@ import os
 import platform
 import random
 import re
+import shlex
+import shutil
+import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass
 from html import unescape
 from http.cookiejar import MozillaCookieJar
+from importlib import metadata
 from typing import Any, Deque
 from urllib.parse import parse_qs, urlparse
 
@@ -24,6 +29,7 @@ import psutil
 import requests
 import spotipy
 import yt_dlp
+from yt_dlp.downloader.http import HttpFD
 from discord.ext import commands
 from dotenv import load_dotenv
 from spotipy.oauth2 import SpotifyClientCredentials
@@ -102,18 +108,54 @@ FFMPEG_BEFORE_OPTIONS = (
 )
 FFMPEG_OPTIONS = "-vn"
 
+
+def ytdl_js_runtimes() -> dict[str, dict[str, str]]:
+    """Select supported runtimes once at startup, including Playwright's bundled Node."""
+    candidates = [
+        ("deno", shutil.which("deno"), (2, 3, 0)),
+        ("node", shutil.which("node"), (22, 0, 0)),
+    ]
+    try:
+        filename = "node.exe" if os.name == "nt" else "node"
+        bundled = metadata.distribution("playwright").locate_file(
+            f"playwright/driver/{filename}"
+        )
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            candidates.append(("node", str(bundled), (22, 0, 0)))
+    except metadata.PackageNotFoundError:
+        pass
+
+    runtimes: dict[str, dict[str, str]] = {}
+    for name, path, minimum in candidates:
+        if not path or name in runtimes:
+            continue
+        try:
+            result = subprocess.run(
+                [path, "--version"], capture_output=True, text=True,
+                timeout=4, check=True,
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            logger.warning("Cannot check %s at %s: %s", name, path, exc)
+            continue
+        version = re.match(r"(?:deno )?v?(\d+)\.(\d+)\.(\d+)", result.stdout.strip())
+        if not version or tuple(map(int, version.groups())) < minimum:
+            logger.warning("Skipping unsupported %s at %s", name, path)
+            continue
+        runtimes[name] = {"path": path}
+        logger.info("yt-dlp enabled %s %s at %s", name, ".".join(version.groups()), path)
+    if not runtimes:
+        logger.warning("No compatible JS runtime. Install Node 22+ or Deno 2.3+.")
+    return runtimes
+
+
 YTDL_OPTIONS: dict[str, Any] = {
     "format": "bestaudio[acodec=opus]/bestaudio/best",
     "quiet": True,
-    "no_warnings": True,
+    "no_warnings": False,
     "no_color": True,
     "socket_timeout": 15,
     "source_address": "0.0.0.0",
-    "extractor_args": {
-        "youtube": {
-            "player_client": ["android", "ios"],
-        }
-    },
+    # Let yt-dlp choose its YouTube clients for the installed version.
 }
 
 logging.basicConfig(
@@ -255,6 +297,7 @@ class QueueItem:
     artist: str | None = None
     webpage_url: str | None = None
     info: dict[str, Any] | None = None
+    from_text_search: bool = False
 
 
 @dataclass
@@ -283,11 +326,14 @@ class Track:
     uploader: str | None = None
     synced_lyrics: SyncedLyrics | None = None
     synced_lyrics_status: str | None = None
+    http_headers: dict[str, str] | None = None
+    relay_audio: bool = False
 
 
 class GuildPlayer:
     def __init__(self) -> None:
         self.queue: Deque[QueueItem] = deque()
+        self.session_id = 0
         self.current: Track | None = None
         self.voice_client: discord.VoiceClient | None = None
         self.text_channel: discord.abc.Messageable | None = None
@@ -1687,6 +1733,10 @@ class QueueView(discord.ui.View):
 
 def ytdl_extract_sync(query: str, *, flat: bool = False) -> dict[str, Any]:
     opts = dict(YTDL_OPTIONS)
+    # Test only candidate formats on YouTube. If one is denied, try the next.
+    host = (urlparse(query).hostname or "").lower()
+    if query.startswith("ytsearch") or host in {"youtube.com", "youtu.be"} or host.endswith(".youtube.com"):
+        opts["check_formats"] = "selected"
     if flat:
         opts["extract_flat"] = "in_playlist"
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -2757,6 +2807,90 @@ def entry_to_queue_item(
     )
 
 
+SEARCH_SECONDS = 12
+SEARCH_STREAM_SECONDS = 20
+# Bound concurrent search processes on the 1 GB host.
+search_slots = asyncio.Semaphore(2)
+
+
+class SearchError(RuntimeError):
+    pass
+
+
+async def youtube_search_entries(query: str) -> list[dict[str, Any]]:
+    """Look up metadata only. A stuck request can be killed without stopping the bot."""
+    args = [
+        sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-plugin-dirs",
+        "--flat-playlist", "--dump-single-json", "--skip-download", "--no-progress",
+        "--socket-timeout", "5", "--extractor-retries", "0", "--retries", "0", "-4",
+    ]
+    for name, config in YTDL_OPTIONS.get("js_runtimes", {}).items():
+        args.extend(["--js-runtimes", f"{name}:{config['path']}"])
+    args.extend(["--", f"ytsearch3:{query}"])
+    async with search_slots:
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            output, errors = await proc.communicate()
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
+    if proc.returncode:
+        # Never send raw extractor output or URLs to Discord.
+        detail = errors.decode("utf-8", "replace").strip().splitlines()
+        message = re.sub(r"https?://\S+", "[URL]", detail[-1]) if detail else "no details"
+        logger.warning("YouTube text search failed (%s): %.250s", proc.returncode, message)
+        raise SearchError("YouTube search failed. Try a direct YouTube or Spotify link.")
+    try:
+        result = json.loads(output)
+    except ValueError as exc:
+        raise SearchError("YouTube returned an unreadable search result. Try a direct link.") from exc
+    entries = result.get("entries") if isinstance(result, dict) else None
+    return entries if isinstance(entries, list) else []
+
+
+async def search_queue_item(
+    query: str, requester: str, requester_avatar_url: str | None,
+) -> list[QueueItem]:
+    started = time.monotonic()
+    logger.info("YouTube text search started")
+    try:
+        entries = await asyncio.wait_for(youtube_search_entries(query), SEARCH_SECONDS)
+    except TimeoutError as exc:
+        logger.warning("YouTube text search timed out after %ss", SEARCH_SECONDS)
+        raise SearchError(
+            f"YouTube search took longer than {SEARCH_SECONDS} seconds. "
+            "Try a more specific title or paste a YouTube or Spotify link."
+        ) from exc
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("live_status") == "is_upcoming":
+            continue
+        if entry.get("availability") in {"private", "premium_only", "subscriber_only"}:
+            continue
+        video_id = entry.get("id")
+        if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            continue
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        # Flat search entries contain webpage URLs, never reusable audio URLs.
+        details = {key: entry[key] for key in (
+            "duration", "thumbnail", "thumbnails", "channel", "uploader",
+        ) if entry.get(key) is not None}
+        logger.info("YouTube text search matched %s in %.2fs", video_id, time.monotonic() - started)
+        return [QueueItem(
+            query=url, title=entry.get("title") or query, artist=entry.get("artist"),
+            requester=requester, requester_avatar_url=requester_avatar_url,
+            webpage_url=url, info=details, from_text_search=True,
+        )]
+    logger.info("YouTube text search returned no usable results")
+    return []
+
+
 async def build_queue_items(
     query: str,
     requester: str,
@@ -2779,8 +2913,11 @@ async def build_queue_items(
     if is_amazon_music_url(query):
         return await amazon_music_items(query, requester, requester_avatar_url)
 
-    lookup = query if is_url(query) else f"ytsearch1:{query}"
-    info = await ytdl_extract(lookup, flat=should_flat_extract_url(query))
+    if not query:
+        return []
+    if not is_url(query):
+        return await search_queue_item(query, requester, requester_avatar_url)
+    info = await ytdl_extract(query, flat=should_flat_extract_url(query))
 
     entries = info.get("entries")
     if entries:
@@ -2799,7 +2936,17 @@ async def build_queue_items(
 async def resolve_queue_item(item: QueueItem) -> Track:
     info = item.info
     source_info = info or {}
-    if not info or not info.get("url"):
+    if item.from_text_search:
+        logger.info("YouTube text search: resolving selected video for playback")
+        try:
+            info = await asyncio.wait_for(
+                ytdl_extract(item.query, flat=True), SEARCH_STREAM_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise SearchError(
+                "I found the video, but its audio timed out. Try a different video."
+            ) from exc
+    elif not info or not info.get("url"):
         info = await ytdl_extract(item.query)
 
     if "entries" in info and info["entries"]:
@@ -2809,10 +2956,21 @@ async def resolve_queue_item(item: QueueItem) -> Track:
     if not stream_url:
         raise RuntimeError("yt-dlp did not return a playable audio stream.")
 
+    # Keep manifest/live inputs with FFmpeg. For direct YouTube media, let
+    # yt-dlp do both the format check and the actual HTTP transfer.
+    host = (urlparse(stream_url).hostname or "").lower()
+    relay_audio = (
+        (host == "googlevideo.com" or host.endswith(".googlevideo.com"))
+        and info.get("protocol", urlparse(stream_url).scheme) in {"http", "https"}
+        and not info.get("is_live")
+        and not info.get("fragments")
+    )
     artist = item.artist or info.get("artist")
     return Track(
         title=info.get("title") or item.title,
         stream_url=stream_url,
+        http_headers=info.get("http_headers"),
+        relay_audio=relay_audio,
         webpage_url=info.get("webpage_url") or item.webpage_url,
         duration=info.get("duration") or source_info.get("duration"),
         requester=item.requester,
@@ -2828,6 +2986,7 @@ async def resolve_queue_item(item: QueueItem) -> Track:
             artist=item.artist,
             webpage_url=item.webpage_url,
             info=None,
+            from_text_search=item.from_text_search,
         ),
     )
 
@@ -2868,12 +3027,129 @@ async def ensure_voice(ctx: commands.Context) -> discord.VoiceClient | None:
     return voice_client
 
 
+def ffmpeg_input_options(track: Track) -> str:
+    """Pass ordinary playback headers, excluding cookies and credentials."""
+    if not is_url(track.stream_url):
+        return FFMPEG_BEFORE_OPTIONS
+    allowed = {"user-agent", "referer", "origin", "accept", "accept-language"}
+    lines = []
+    for key, value in (track.http_headers or {}).items():
+        if not isinstance(key, str) or key.lower() not in allowed:
+            continue
+        if not isinstance(value, str) or not value or re.search(r"[\x00-\x1f\x7f]", value):
+            continue
+        lines.append(f"{key}: {value}\r\n")
+    if not lines:
+        return FFMPEG_BEFORE_OPTIONS
+    return FFMPEG_BEFORE_OPTIONS + " -headers " + shlex.quote("".join(lines))
+
+
+class AudioPipeDownloader(HttpFD):
+    """Use yt-dlp's normal HTTP transport, directing stdout to one decoder."""
+
+    def __init__(self, ydl: yt_dlp.YoutubeDL, output: Any):
+        super().__init__(ydl, ydl.params)
+        self.output = output
+
+    def sanitize_open(self, filename: str, open_mode: str):
+        if filename != "-":
+            raise ValueError("Audio relay requires pipe output.")
+        return self.output, "-"
+
+
+class YouTubePCM(discord.AudioSource):
+    """Feed direct YouTube audio to FFmpeg without a second HTTP client."""
+
+    def __init__(self, track: Track):
+        self._closed = threading.Event()
+        self._failure: str | None = None
+        self._played = False
+        self._process = subprocess.Popen(
+            [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-protocol_whitelist", "pipe", "-i", "pipe:0",
+                "-vn", "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1",
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        self._worker = threading.Thread(
+            target=self._feed, args=(track,), name="vibetunes-audio", daemon=True,
+        )
+        try:
+            self._worker.start()
+        except Exception:
+            self.cleanup()
+            raise
+        logger.info("YouTube playback: yt-dlp audio relay started")
+
+    def _feed(self, track: Track) -> None:
+        # The OS pipe applies backpressure when playback is paused. No audio
+        # file is saved. Closing stdin signals EOF to the decoder on all exits.
+        opts = {
+            **YTDL_OPTIONS, "noprogress": True, "continuedl": False,
+            "nopart": True, "updatetime": False, "retries": 1,
+            "http_chunk_size": 1024 * 1024, "buffersize": 32768,
+            "noresizebuffer": True,
+            # Report failures once via read(), without dumping signed URLs
+            # or expected broken-pipe messages during skip/stop.
+            "logger": logging.Logger("audio_transfer", level=logging.CRITICAL),
+        }
+        info = {"url": track.stream_url, "http_headers": track.http_headers or {}}
+        try:
+            with yt_dlp.YoutubeDL(opts, auto_init=False) as ydl:
+                downloader = AudioPipeDownloader(ydl, self._process.stdin)
+                if not downloader.real_download("-", info):
+                    self._failure = "YouTube audio transfer failed."
+        except Exception as exc:
+            if not self._closed.is_set():
+                status = getattr(exc, "status", None)
+                reason = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
+                self._failure = f"YouTube audio transfer failed ({reason})."
+        finally:
+            try:
+                self._process.stdin.close()
+            except OSError:
+                pass
+
+    def read(self) -> bytes:
+        # discord.py expects one 20 ms frame of stereo 48 kHz signed PCM.
+        frame = self._process.stdout.read(3840)
+        if len(frame) == 3840:
+            if not self._played:
+                logger.info("YouTube playback: first PCM frame decoded")
+                self._played = True
+            return frame
+        if not self._closed.is_set():
+            code = self._process.wait(timeout=5)
+            if self._failure:
+                raise RuntimeError(self._failure)
+            if code or not self._played:
+                raise RuntimeError(f"FFmpeg could not decode YouTube audio (exit {code}).")
+        return b""
+
+    def cleanup(self) -> None:
+        process = getattr(self, "_process", None)
+        if process is None or self._closed.is_set():
+            return
+        self._closed.set()
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        process.stdout.close()
+        # The worker owns stdin. Closing the decoder releases a blocked write.
+        if not self._worker.is_alive() and not process.stdin.closed:
+            process.stdin.close()
+
+
 def make_audio_source(player: GuildPlayer, track: Track) -> discord.PCMVolumeTransformer:
-    source = discord.FFmpegPCMAudio(
-        track.stream_url,
-        before_options=FFMPEG_BEFORE_OPTIONS,
-        options=FFMPEG_OPTIONS,
-    )
+    if track.relay_audio:
+        source = YouTubePCM(track)
+    else:
+        source = discord.FFmpegPCMAudio(
+            track.stream_url,
+            before_options=ffmpeg_input_options(track),
+            options=FFMPEG_OPTIONS,
+        )
     return discord.PCMVolumeTransformer(source, volume=player.volume)
 
 
@@ -2887,12 +3163,25 @@ def on_track_done(guild_id: int, error: Exception | None) -> None:
             player.playback_active = False
             old_now_playing_messages = detach_now_playing_messages(player)
             was_manual_stop = player.manual_stop
+            failed = bool(error and not player.skip_requested and not was_manual_stop)
+            if failed:
+                # A failed track must not be enqueued forever in repeat mode.
+                player.current = None
             if was_manual_stop:
                 player.manual_stop = False
                 player.current = None
         await delete_messages(old_now_playing_messages)
         if was_manual_stop:
             return
+        if failed:
+            try:
+                await send_embed(
+                    player.text_channel, "Playback failed",
+                    "The audio stream stopped unexpectedly. Skipping this track.",
+                    color=ERROR_COLOR,
+                )
+            except discord.HTTPException:
+                logger.warning("Could not send playback error to Discord.")
         await play_next(guild_id)
 
     bot.loop.call_soon_threadsafe(lambda: asyncio.create_task(advance()))
@@ -2910,6 +3199,7 @@ async def play_next(guild_id: int) -> None:
         if player.playback_active:
             return
         player.playback_active = True
+        session_id = player.session_id
 
         if player.loop_current and player.current and not player.skip_requested:
             player.queue.appendleft(player.current.source_item)
@@ -2952,21 +3242,32 @@ async def play_next(guild_id: int) -> None:
     try:
         track = await resolve_queue_item(item)
     except Exception as exc:
-        logger.exception("Could not resolve queued item: %s", item.query)
-        await send_embed(
-            player.text_channel,
-            "Could not play track",
-            f"`{item.title}`\n{exc}",
-            color=ERROR_COLOR,
-        )
+        if session_id != player.session_id:
+            return
+        if isinstance(exc, SearchError):
+            logger.warning("YouTube text search: %s", exc)
+        else:
+            logger.exception("Could not resolve queued item: %s", item.query)
+        try:
+            await send_embed(
+                player.text_channel, "Could not play track",
+                f"`{item.title}`\n{exc}", color=ERROR_COLOR,
+            )
+        except discord.HTTPException:
+            logger.warning("Could not send track error to Discord.")
         async with player.lock:
+            if session_id != player.session_id:
+                return
             player.playback_active = False
+            player.current = None
         await play_next(guild_id)
         return
 
     old_now_playing_messages = []
     should_return = False
     async with player.lock:
+        if session_id != player.session_id:
+            return
         if player.manual_stop:
             player.playback_active = False
             player.current = None
@@ -2985,10 +3286,17 @@ async def play_next(guild_id: int) -> None:
             player.playback_started_at = time.monotonic()
             player.paused_started_at = None
             player.total_paused_seconds = 0.0
-            player.voice_client.play(
-                make_audio_source(player, track),
-                after=lambda error: on_track_done(guild_id, error),
-            )
+            source = None
+            try:
+                source = make_audio_source(player, track)
+                player.voice_client.play(
+                    source, after=lambda error: on_track_done(guild_id, error),
+                )
+            except Exception as exc:
+                if source is not None:
+                    source.cleanup()
+                on_track_done(guild_id, exc)
+                return
             TRACKS_STARTED += 1
 
     if old_now_playing_messages:
@@ -3095,25 +3403,31 @@ async def play(ctx: commands.Context, *, query: str | None = None) -> None:
     player = player_for(ctx.guild.id)
     cancel_idle_disconnect_task(player)
 
-    async with ctx.typing():
-        try:
+    session_id = player.session_id
+    try:
+        async with ctx.typing():
             items = await build_queue_items(
                 query,
                 requester=ctx.author.display_name,
                 requester_avatar_url=ctx.author.display_avatar.url,
             )
-        except Exception as exc:
-            logger.exception("Could not build queue items for %s", query)
-            await reply_embed(
-                ctx,
-                "Could not queue that",
-                str(exc),
-                color=ERROR_COLOR,
-                requester=ctx.author,
-            )
+    except Exception as exc:
+        if session_id != player.session_id:
             return
+        start_idle_disconnect_task(ctx.guild.id)
+        if not isinstance(exc, SearchError):
+            logger.exception("Could not build queue items for %s", query)
+        await reply_embed(
+            ctx,
+            "Search failed" if isinstance(exc, SearchError) else "Could not queue that",
+            str(exc), color=ERROR_COLOR, requester=ctx.author,
+        )
+        return
 
+    if session_id != player.session_id:
+        return
     if not items:
+        start_idle_disconnect_task(ctx.guild.id)
         await reply_embed(
             ctx,
             "No playable results",
@@ -3262,6 +3576,7 @@ async def clear_music_state_and_disconnect(
         return
 
     cancel_idle_disconnect_task(player)
+    player.session_id += 1
     player.queue.clear()
     player.manual_stop = voice_active
     player.loop_current = False
@@ -3619,6 +3934,12 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError) 
 def main() -> None:
     if not DISCORD_TOKEN:
         raise RuntimeError("DISCORD_TOKEN is missing. Add it to your .env file.")
+    try:
+        ejs_version = metadata.version("yt-dlp-ejs")
+    except metadata.PackageNotFoundError:
+        ejs_version = "missing (install yt-dlp[default])"
+    logger.info("yt-dlp %s | EJS %s | YouTube relay v1 | text search v2", yt_dlp.version.__version__, ejs_version)
+    YTDL_OPTIONS["js_runtimes"] = ytdl_js_runtimes()
     bot.run(DISCORD_TOKEN)
 
 

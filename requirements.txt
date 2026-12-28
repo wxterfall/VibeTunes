@@ -1,6 +1,6 @@
 discord.py[voice]
 PyNaCl
-yt-dlp
+yt-dlp[default]==2026.12.12
 spotipy
 lyricsgenius
 python-dotenv
