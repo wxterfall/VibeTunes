@@ -297,6 +297,7 @@ class QueueItem:
     artist: str | None = None
     webpage_url: str | None = None
     info: dict[str, Any] | None = None
+    from_text_search: bool = False
 
 
 @dataclass
@@ -332,6 +333,7 @@ class Track:
 class GuildPlayer:
     def __init__(self) -> None:
         self.queue: Deque[QueueItem] = deque()
+        self.session_id = 0
         self.current: Track | None = None
         self.voice_client: discord.VoiceClient | None = None
         self.text_channel: discord.abc.Messageable | None = None
@@ -2805,6 +2807,90 @@ def entry_to_queue_item(
     )
 
 
+SEARCH_SECONDS = 12
+SEARCH_STREAM_SECONDS = 20
+# Bound concurrent search processes on the 1 GB host.
+search_slots = asyncio.Semaphore(2)
+
+
+class SearchError(RuntimeError):
+    pass
+
+
+async def youtube_search_entries(query: str) -> list[dict[str, Any]]:
+    """Look up metadata only. A stuck request can be killed without stopping the bot."""
+    args = [
+        sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-plugin-dirs",
+        "--flat-playlist", "--dump-single-json", "--skip-download", "--no-progress",
+        "--socket-timeout", "5", "--extractor-retries", "0", "--retries", "0", "-4",
+    ]
+    for name, config in YTDL_OPTIONS.get("js_runtimes", {}).items():
+        args.extend(["--js-runtimes", f"{name}:{config['path']}"])
+    args.extend(["--", f"ytsearch3:{query}"])
+    async with search_slots:
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            output, errors = await proc.communicate()
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
+    if proc.returncode:
+        # Never send raw extractor output or URLs to Discord.
+        detail = errors.decode("utf-8", "replace").strip().splitlines()
+        message = re.sub(r"https?://\S+", "[URL]", detail[-1]) if detail else "no details"
+        logger.warning("YouTube text search failed (%s): %.250s", proc.returncode, message)
+        raise SearchError("YouTube search failed. Try a direct YouTube or Spotify link.")
+    try:
+        result = json.loads(output)
+    except ValueError as exc:
+        raise SearchError("YouTube returned an unreadable search result. Try a direct link.") from exc
+    entries = result.get("entries") if isinstance(result, dict) else None
+    return entries if isinstance(entries, list) else []
+
+
+async def search_queue_item(
+    query: str, requester: str, requester_avatar_url: str | None,
+) -> list[QueueItem]:
+    started = time.monotonic()
+    logger.info("YouTube text search started")
+    try:
+        entries = await asyncio.wait_for(youtube_search_entries(query), SEARCH_SECONDS)
+    except TimeoutError as exc:
+        logger.warning("YouTube text search timed out after %ss", SEARCH_SECONDS)
+        raise SearchError(
+            f"YouTube search took longer than {SEARCH_SECONDS} seconds. "
+            "Try a more specific title or paste a YouTube or Spotify link."
+        ) from exc
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("live_status") == "is_upcoming":
+            continue
+        if entry.get("availability") in {"private", "premium_only", "subscriber_only"}:
+            continue
+        video_id = entry.get("id")
+        if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            continue
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        # Flat search entries contain webpage URLs, never reusable audio URLs.
+        details = {key: entry[key] for key in (
+            "duration", "thumbnail", "thumbnails", "channel", "uploader",
+        ) if entry.get(key) is not None}
+        logger.info("YouTube text search matched %s in %.2fs", video_id, time.monotonic() - started)
+        return [QueueItem(
+            query=url, title=entry.get("title") or query, artist=entry.get("artist"),
+            requester=requester, requester_avatar_url=requester_avatar_url,
+            webpage_url=url, info=details, from_text_search=True,
+        )]
+    logger.info("YouTube text search returned no usable results")
+    return []
+
+
 async def build_queue_items(
     query: str,
     requester: str,
@@ -2827,8 +2913,11 @@ async def build_queue_items(
     if is_amazon_music_url(query):
         return await amazon_music_items(query, requester, requester_avatar_url)
 
-    lookup = query if is_url(query) else f"ytsearch1:{query}"
-    info = await ytdl_extract(lookup, flat=should_flat_extract_url(query))
+    if not query:
+        return []
+    if not is_url(query):
+        return await search_queue_item(query, requester, requester_avatar_url)
+    info = await ytdl_extract(query, flat=should_flat_extract_url(query))
 
     entries = info.get("entries")
     if entries:
@@ -2847,7 +2936,17 @@ async def build_queue_items(
 async def resolve_queue_item(item: QueueItem) -> Track:
     info = item.info
     source_info = info or {}
-    if not info or not info.get("url"):
+    if item.from_text_search:
+        logger.info("YouTube text search: resolving selected video for playback")
+        try:
+            info = await asyncio.wait_for(
+                ytdl_extract(item.query, flat=True), SEARCH_STREAM_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise SearchError(
+                "I found the video, but its audio timed out. Try a different video."
+            ) from exc
+    elif not info or not info.get("url"):
         info = await ytdl_extract(item.query)
 
     if "entries" in info and info["entries"]:
@@ -2887,6 +2986,7 @@ async def resolve_queue_item(item: QueueItem) -> Track:
             artist=item.artist,
             webpage_url=item.webpage_url,
             info=None,
+            from_text_search=item.from_text_search,
         ),
     )
 
@@ -3099,6 +3199,7 @@ async def play_next(guild_id: int) -> None:
         if player.playback_active:
             return
         player.playback_active = True
+        session_id = player.session_id
 
         if player.loop_current and player.current and not player.skip_requested:
             player.queue.appendleft(player.current.source_item)
@@ -3141,21 +3242,32 @@ async def play_next(guild_id: int) -> None:
     try:
         track = await resolve_queue_item(item)
     except Exception as exc:
-        logger.exception("Could not resolve queued item: %s", item.query)
-        await send_embed(
-            player.text_channel,
-            "Could not play track",
-            f"`{item.title}`\n{exc}",
-            color=ERROR_COLOR,
-        )
+        if session_id != player.session_id:
+            return
+        if isinstance(exc, SearchError):
+            logger.warning("YouTube text search: %s", exc)
+        else:
+            logger.exception("Could not resolve queued item: %s", item.query)
+        try:
+            await send_embed(
+                player.text_channel, "Could not play track",
+                f"`{item.title}`\n{exc}", color=ERROR_COLOR,
+            )
+        except discord.HTTPException:
+            logger.warning("Could not send track error to Discord.")
         async with player.lock:
+            if session_id != player.session_id:
+                return
             player.playback_active = False
+            player.current = None
         await play_next(guild_id)
         return
 
     old_now_playing_messages = []
     should_return = False
     async with player.lock:
+        if session_id != player.session_id:
+            return
         if player.manual_stop:
             player.playback_active = False
             player.current = None
@@ -3291,25 +3403,31 @@ async def play(ctx: commands.Context, *, query: str | None = None) -> None:
     player = player_for(ctx.guild.id)
     cancel_idle_disconnect_task(player)
 
-    async with ctx.typing():
-        try:
+    session_id = player.session_id
+    try:
+        async with ctx.typing():
             items = await build_queue_items(
                 query,
                 requester=ctx.author.display_name,
                 requester_avatar_url=ctx.author.display_avatar.url,
             )
-        except Exception as exc:
-            logger.exception("Could not build queue items for %s", query)
-            await reply_embed(
-                ctx,
-                "Could not queue that",
-                str(exc),
-                color=ERROR_COLOR,
-                requester=ctx.author,
-            )
+    except Exception as exc:
+        if session_id != player.session_id:
             return
+        start_idle_disconnect_task(ctx.guild.id)
+        if not isinstance(exc, SearchError):
+            logger.exception("Could not build queue items for %s", query)
+        await reply_embed(
+            ctx,
+            "Search failed" if isinstance(exc, SearchError) else "Could not queue that",
+            str(exc), color=ERROR_COLOR, requester=ctx.author,
+        )
+        return
 
+    if session_id != player.session_id:
+        return
     if not items:
+        start_idle_disconnect_task(ctx.guild.id)
         await reply_embed(
             ctx,
             "No playable results",
@@ -3458,6 +3576,7 @@ async def clear_music_state_and_disconnect(
         return
 
     cancel_idle_disconnect_task(player)
+    player.session_id += 1
     player.queue.clear()
     player.manual_stop = voice_active
     player.loop_current = False
@@ -3819,7 +3938,7 @@ def main() -> None:
         ejs_version = metadata.version("yt-dlp-ejs")
     except metadata.PackageNotFoundError:
         ejs_version = "missing (install yt-dlp[default])"
-    logger.info("yt-dlp %s | EJS %s | YouTube relay v1", yt_dlp.version.__version__, ejs_version)
+    logger.info("yt-dlp %s | EJS %s | YouTube relay v1 | text search v2", yt_dlp.version.__version__, ejs_version)
     YTDL_OPTIONS["js_runtimes"] = ytdl_js_runtimes()
     bot.run(DISCORD_TOKEN)
 
